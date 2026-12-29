@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+
+export PATH="/mnt/sda1/sap_wine/.wine/wine-11.0-amd64-wow64/bin:$PATH"
+export LD_LIBRARY_PATH="/mnt/sda1/sap_wine/.wine/wine-11.0-amd64-wow64/lib:$LD_LIBRARY_PATH"
+export WINEPREFIX="/mnt/sda1/sap_wine/prefix/SAP_GUI_WIME"
+export WINEARCH=win64
+# export WINEDEBUG=-all
+# export WINEESYNC=1
+
+WINE="$ROOT_PREFIX/.wine/wine-11.0-amd64-wow64/bin/wine"
+
+wineserver -p
+
+"$WINE" "C://Program Files (x86)/SAP/FrontEnd/SAPgui/saplogon.exe"
