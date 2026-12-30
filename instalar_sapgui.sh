@@ -100,8 +100,11 @@ exec 8>"$DESTINO/.etapas/trava"; flock -n 8 || erro "Ja ha uma instalacao em and
 
 # Midia da SAP: pasta com Setup/NwSapSetup.exe ou pacote de arquivo unico (gui*.exe).
 # Com os dois na mesma pasta, o gui*.exe e aplicado depois, como patch.
+# O pacote de 64 bits (SAPGUI64) nao serve: as correcoes deste script sao para o de 32 bits.
+pacote_64() { local l; l=$(cabextract -l "$1" 2>/dev/null) || true; [[ $l == *SapGui64Setup.xml* ]]; }
+SO_64=''
 if [[ -f $ORIGEM ]]; then
-  mapfile -t achados <<<"$ORIGEM"
+  if pacote_64 "$ORIGEM"; then SO_64=$ORIGEM; achados=(); else mapfile -t achados <<<"$ORIGEM"; fi
 else
   mapfile -t achados < <(find "$ORIGEM" -maxdepth 9 -type f -ipath '*/Setup/NwSapSetup.exe' \
     ! -ipath '*/Win64/*' ! -ipath '*SAPCONSOLE*' ! -ipath '*SAPSprint*' ! -ipath '*PreCalServer*' 2>/dev/null | sort)
@@ -109,10 +112,14 @@ else
   validos=(); for a in "${achados[@]}"; do [[ -n $(find "$(dirname "$a")" -maxdepth 1 -iname 'SapGuiSetup.xml' 2>/dev/null) ]] && validos+=("$a"); done
   achados=("${validos[@]}")
   mapfile -t pacotes < <(find "$ORIGEM" -maxdepth 4 -type f -iname 'gui[0-9]*.exe' 2>/dev/null | sort -V)
+  validos=(); for a in "${pacotes[@]}"; do if pacote_64 "$a"; then SO_64=$a; else validos+=("$a"); fi; done
+  pacotes=("${validos[@]}")
   if (( ${#achados[@]} == 0 )); then achados=("${pacotes[@]}")
   elif (( ${#pacotes[@]} )); then PATCH_SAP=${pacotes[-1]}; fi
 fi
-if (( ${#achados[@]} == 0 )); then
+if (( ${#achados[@]} == 0 )) && [[ -n $SO_64 ]]; then
+  erro "$(basename "$SO_64") e o SAP GUI de 64 bits, que este script nao suporta. Baixe o pacote de 32 bits (Win32)."
+elif (( ${#achados[@]} == 0 )); then
   erro "Nao achei o instalador do SAP GUI (32 bits) em $ORIGEM. Se for um .zip, extraia antes; a pasta certa contem GUI/Windows/Win32."
 elif (( ${#achados[@]} == 1 )); then
   SETUP=${achados[0]}
@@ -132,7 +139,12 @@ export W_CACHE=$DESTINO/downloads/winetricks WINETRICKS_LATEST_VERSION_CHECK=dis
 export WINETRICKS_DOWNLOADER=curl
 unset WINEDLLOVERRIDES WINELOADER LD_LIBRARY_PATH || true
 C=$WINEPREFIX/drive_c
-SAPGUI="$C/Program Files (x86)/SAP/FrontEnd/SAPgui"
+# A 7.70 instala em "SAPgui" e a 8.00 em "SAPGUI"
+tem_sapgui() { # $@=arquivos que precisam existir na pasta do SAP GUI
+  local f; for f in "$@"; do
+    [[ -n $(find "$C/Program Files (x86)/SAP/FrontEnd" -mindepth 2 -maxdepth 2 -ipath "*/SAPgui/$f" 2>/dev/null) ]] || return 1
+  done
+}
 trap 'erro "A instalacao parou inesperadamente (linha $LINENO). Rode de novo com a mesma pasta para continuar."' ERR
 
 { echo; echo "##### $(date) destino=$DESTINO setup=$SETUP"; } >>"$LOG"
@@ -178,20 +190,38 @@ instalar_webview2() {
   fechar_wine
   compgen -G "$C/Program Files (x86)/Microsoft/EdgeWebView/Application/*/msedgewebview2.exe"
 }
-rodar_pacote() { # a SAP devolve 144 no Wine mesmo quando instala; quem decide e a verificacao dos arquivos
+# O auto-extrator novo (8.00) confere as permissoes da pasta temporaria, que o Wine nao
+# reproduz, e desiste com "Cannot create directory, tried 1000 times".
+extrator_novo() { head -c 1048576 "$1" | python3 -I -c 'import sys; sys.exit("tried 1000 times".encode("utf-16le") not in sys.stdin.buffer.read())'; }
+rodar_setup() { # $1=pasta que contem Setup/  $2...=opcoes extras
+  local d=$1; shift
+  ( cd "$d" && timeout 2400 wine Setup/NwSapSetup.exe /Silent \
+    /Product:"$PRODUTOS" /TitleComponent:SAPGUI /IgnoreMissingProducts "$@" ) || echo "codigo de saida: $?"
+}
+rodar_pacote() { # $1=pacote  $2...=opcoes extras para o setup interno
+  local pacote=$1 tmp=$DESTINO/downloads/sap_extraido; shift
+  if extrator_novo "$pacote"; then
+    rm -rf "$tmp"; mkdir -p "$tmp" && cabextract -q -d "$tmp" "$pacote" || return 1
+    rodar_setup "$tmp" "$@"; fechar_wine
+    rm -rf "$tmp"
+  else
+    rodar_exe "$pacote"
+  fi
+}
+rodar_exe() { # a SAP devolve 144 no Wine mesmo quando instala; quem decide e a verificacao dos arquivos
   ( cd "$(dirname "$1")" && timeout 2400 wine "$(basename "$1")" /Silent ) || echo "codigo de saida: $?"
 }
-aplicar_patch_sap() { rodar_pacote "$PATCH_SAP"; fechar_wine; [[ -f $SAPGUI/saplogon.exe && -f $SAPGUI/SAPHTMLWrapper.ocx ]]; }
+aplicar_patch_sap() { rodar_pacote "$PATCH_SAP" /Update || return 1; fechar_wine; tem_sapgui saplogon.exe SAPHTMLWrapper.ocx; }
 instalar_sap() {
   wine winecfg -v win10 || return 1
   if [[ ${SETUP,,} == */setup/nwsapsetup.exe ]]; then
     ( cd "$(dirname "$(dirname "$SETUP")")" && timeout 2400 wine "Setup/$(basename "$SETUP")" /Silent \
       /Product:"$PRODUTOS" /TitleComponent:SAPGUI /IgnoreMissingProducts ) || echo "codigo de saida: $?"
   else
-    rodar_pacote "$SETUP"
+    rodar_pacote "$SETUP" || return 1
   fi
   fechar_wine
-  [[ -f $SAPGUI/saplogon.exe ]]
+  tem_sapgui saplogon.exe
 }
 corrigir_combase() {
   local dll=$C/windows/syswow64/combase.dll
@@ -279,7 +309,8 @@ export PATH=$AQUI/wine/wine-11.0-amd64-wow64/bin:$PATH
 export WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--disable-gpu"
 # Esconde as janelas auxiliares 1x1 do SAP (Cinnamon)
 [[ ${XDG_CURRENT_DESKTOP:-} == *Cinnamon* ]] && setsid "$AQUI/patch/ocultar_fantasmas.sh" >/dev/null 2>&1 &
-cd "$WINEPREFIX/drive_c/Program Files (x86)/SAP/FrontEnd/SAPgui" || exit 1
+# A 7.70 usa a pasta "SAPgui" e a 8.00 "SAPGUI"
+cd "$WINEPREFIX/drive_c/Program Files (x86)/SAP/FrontEnd"/[Ss][Aa][Pp][Gg][Uu][Ii] || exit 1
 exec wine saplogon.exe "$@"
 FIM_SH
 chmod +x "$DESTINO/launcher.sh" "$DESTINO/patch/ocultar_fantasmas.sh"
